@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<!--
+  fusion_tree_editor.html
+  Interactive splitting-tree + braid diagram (same geometry as plot_fusion_tree_braid.py).
+
+  Reading convention: bottom to top. The root splits, its children may split again, and the
+  leaves are then braided. Braid word (ij) = slot i passes OVER slot j, slots counted from 1
+  on the left at the bottom of that crossing; words are applied left to right = bottom to top.
+
+  External libraries (need internet): MathJax 3 (LaTeX labels), jsPDF + svg2pdf.js (PDF export).
+  Without MathJax labels are drawn as plain text; without jsPDF the print dialog is used for PDF.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Fusion tree editor</title>
+<script>
+  window.MathJax = {
+    svg: { fontCache: 'none' },
+    startup: {
+      typeset: false,
+      ready: function () {
+        MathJax.startup.defaultReady();
+        MathJax.startup.promise.then(function () { mjReady = true; texCache.clear(); sync(); });
+      }
+    }
+  };
+  var mjReady = false;
+</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/svg2pdf.js@2.2.3/dist/svg2pdf.umd.min.js"></script>
+<style>
+  body { background: #fff; font-family: sans-serif; margin: 20px; }
+  input.lab { width: 7em; }
+  input#braid { width: 20em; }
+  .warn { color: #b00000; margin-left: 8px; }
+  .row { margin: 4px 0; }
+  #preview { margin: 10px 0 16px 0; }
+  .note { color: #555; font-size: 90%; }
+</style>
+</head>
+<body>
+
+<div id="preview"></div>
+
+<div class="note">Each row: parent &rarr; child 1 (left), child 2 (right). LaTeX allowed, e.g. \sigma.
+  Repeated labels are numbered b(1), b(2), ... from bottom to top, then left to right.</div>
+<div id="rows"></div>
+<button id="addBtn">Add splitting</button>
+
+<p>Braid words: <input id="braid" value="(12)">
+  <span id="braidWarn" class="warn"></span><br>
+  <span class="note">(ij): slot i passes over slot j (j = i&plusmn;1), slots counted from 1 on the left.
+  Words are read left to right = bottom to top. Empty = no braiding.</span><br>
+  <span class="note" id="slotInfo"></span></p>
+
+<p><button id="updateBtn">Update preview</button></p>
+<p><button id="pdfBtn">Export PDF</button> <button id="svgBtn">Export SVG</button>
+  <span id="exportWarn" class="warn"></span></p>
+
+<script>
+// ---------------------------------------------------------------------------
+// Geometry / style (units of the slot spacing; same defaults as the MATLAB script)
+// ---------------------------------------------------------------------------
+const P = {
+  U: 60,                 // px per unit
+  fontPx: 28.8,          // label size
+  lw: 4,                 // line width (px)
+  levelGap: 0.1, initialStem: 0.25, crossingDrop: 0.85,
+  braidToFusion: 0.5, fusionDrop: 0.4, outputDrop: 0.75,
+  crossingGap: 0.14,     // in the curve parameter t
+  topLabelOff: [0.08, 0.12], leafLabelOff: [0.08, 0.16],
+  linkLabelOff: [0.18, -0.15], finalLabelOff: [0.10, 0.0]
+};
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+let nextNodeId = 0;
+function newNode(text) { return { id: nextNodeId++, text: text }; }
+const root = newNode('a');
+// rows[0] is the root splitting (its parent box edits the root label).
+const rows = [];
+let tree = null, names = {};
+
+function addRow(parentText, t1, t2, isRoot) {
+  const r = {
+    isRoot: !!isRoot,
+    parentId: isRoot ? root.id : null,
+    parentText: parentText, parentShown: null, pendingMsg: '',
+    c1: newNode(t1), c2: newNode(t2), el: null
+  };
+  const div = document.createElement('div');
+  div.className = 'row';
+  div.innerHTML =
+    '<span class="title"></span> <input class="lab p"> &rarr; <input class="lab c1"> <input class="lab c2"> ' +
+    (isRoot ? '' : '<button class="rm">Remove</button>') + '<span class="warn"></span>';
+  r.el = div;
+  r.inP = div.querySelector('.p'); r.inC1 = div.querySelector('.c1'); r.inC2 = div.querySelector('.c2');
+  r.warnEl = div.querySelector('.warn');
+  r.inP.value = parentText; r.inC1.value = t1; r.inC2.value = t2;
+  [r.inP, r.inC1, r.inC2].forEach(inp => inp.addEventListener('change', sync));
+  if (!isRoot) div.querySelector('.rm').addEventListener('click', () => {
+    rows.splice(rows.indexOf(r), 1); div.remove(); sync();
+  });
+  document.getElementById('rows').appendChild(div);
+  rows.push(r);
+  return r;
+}
+
+// "b(2)" -> {base:"b", idx:2};  "b" -> {base:"b", idx:null}
+function parseName(s) {
+  s = (s || '').trim();
+  const m = s.match(/^(.*?)\s*\((\d+)\)$/);
+  if (m && m[1].trim() !== '') return { base: m[1].trim(), idx: parseInt(m[2], 10) };
+  return { base: s, idx: null };
+}
+
+// ---------------------------------------------------------------------------
+// Tree building, numbering, parent resolution
+// ---------------------------------------------------------------------------
+function buildTree() {
+  const children = {}, inTree = new Set([root.id]), status = new Map();
+  let progress = true;
+  while (progress) {
+    progress = false;
+    for (const r of rows) {
+      if (status.get(r) === 'ok') continue;
+      if (r.parentId === null || !inTree.has(r.parentId)) continue;
+      if (children[r.parentId]) continue;           // already split (decided below)
+      children[r.parentId] = [r.c1.id, r.c2.id];
+      inTree.add(r.c1.id); inTree.add(r.c2.id);
+      status.set(r, 'ok'); progress = true;
+    }
+  }
+  for (const r of rows) {
+    if (status.get(r) === 'ok') continue;
+    if (r.parentId === null) status.set(r, r.pendingMsg || 'enter a parent label');
+    else if (!inTree.has(r.parentId)) status.set(r, 'parent is no longer in the tree');
+    else status.set(r, 'this parent is already split in another row');
+  }
+  const nodes = {};
+  nodes[root.id] = root;
+  for (const r of rows) { nodes[r.c1.id] = r.c1; nodes[r.c2.id] = r.c2; }
+  return { children, inTree, status, nodes };
+}
+
+// Layout of the tree (also used for the numbering order).
+function layout(T) {
+  const leaves = [], info = {};
+  (function walk(id, parent, side) {
+    const ch = T.children[id];
+    if (!ch) { info[id] = { leaf: true, l: leaves.length, r: leaves.length, H: 0, parent, side }; leaves.push(id); return; }
+    walk(ch[0], id, 'left'); walk(ch[1], id, 'right');
+    info[id] = { leaf: false, l: info[ch[0]].l, r: info[ch[1]].r,
+                 H: 1 + Math.max(info[ch[0]].H, info[ch[1]].H), parent, side };
+  })(root.id, null, null);
+  const Hroot = info[root.id].H;
+  const yRoot = P.outputDrop, yLeaves = yRoot + Hroot * P.fusionDrop;
+  for (const id in info) {
+    const o = info[id];
+    o.x = 0.5 * (o.l + o.r);
+    o.y = o.leaf ? yLeaves : yRoot + (Hroot - o.H) * P.fusionDrop;   // vertex / leaf point
+  }
+  for (const id in info) {
+    const o = info[id];
+    o.startY = o.parent === null ? 0 : info[o.parent].y;            // bottom end of its line
+  }
+  return { leaves, info, yRoot, yLeaves };
+}
+
+function computeNames(T) {
+  const L = layout(T);
+  const ids = Object.keys(L.info).map(Number);
+  ids.sort((a, b) => (L.info[a].startY - L.info[b].startY) || (L.info[a].x - L.info[b].x));
+  const groups = {};
+  for (const id of ids) {
+    const base = T.nodes[id].text.trim();
+    if (base === '') continue;
+    (groups[base] = groups[base] || []).push(id);
+  }
+  const nm = {};
+  for (const id of ids) nm[id] = T.nodes[id].text.trim();
+  for (const base in groups) {
+    const g = groups[base];
+    if (g.length > 1) g.forEach((id, k) => { nm[id] = base + '(' + (k + 1) + ')'; });
+  }
+  return { nm, groups };
+}
+
+function resolveParent(text, groups) {
+  const { base, idx } = parseName(text);
+  if (base === '') return { msg: 'enter a parent label' };
+  const g = groups[base];
+  if (!g) return { msg: '"' + base + '" is not a label in the tree' };
+  if (idx === null) {
+    if (g.length === 1) return { id: g[0] };
+    return { msg: '"' + base + '" appears ' + g.length + ' times: write ' + base + '(1) ... ' + base + '(' + g.length + ')' };
+  }
+  if (idx >= 1 && idx <= g.length) return { id: g[idx - 1] };
+  return { msg: 'there is no ' + base + '(' + idx + ')' };
+}
+
+// ---------------------------------------------------------------------------
+// Braid words
+// ---------------------------------------------------------------------------
+function parseBraid(str, n) {
+  const s = str.trim();
+  if (s === '') return { list: [] };
+  const rest = s.replace(/\([^()]*\)/g, '').trim();
+  if (rest !== '') return { err: 'unexpected text "' + rest + '"; use pairs like (12)(23)' };
+  const list = [];
+  for (const m of s.matchAll(/\(([^()]*)\)/g)) {
+    const c = m[1].trim();
+    let i, j, mm;
+    if ((mm = c.match(/^(\d+)\s*[, ]\s*(\d+)$/))) { i = +mm[1]; j = +mm[2]; }
+    else if (/^\d\d$/.test(c)) { i = +c[0]; j = +c[1]; }
+    else return { err: '"(' + c + ')" is not a pair of slots (use (1,2) for slots above 9)' };
+    if (Math.abs(i - j) !== 1) return { err: '"(' + c + ')": slots must be neighbours' };
+    if (Math.min(i, j) < 1 || Math.max(i, j) > n) return { err: '"(' + c + ')": slots must be between 1 and ' + n };
+    list.push({ over: i - 1, under: j - 1, lo: Math.min(i, j) - 1 });
+  }
+  return { list };
+}
+
+// Bottom-up greedy grouping of disjoint crossings into one height level.
+function crossingLevels(list, n) {
+  const levels = [];
+  let k = 0;
+  while (k < list.length) {
+    const used = new Array(n).fill(false), lev = [];
+    while (k < list.length) {
+      const c = list[k];
+      if (used[c.lo] || used[c.lo + 1]) break;
+      lev.push(c); used[c.lo] = used[c.lo + 1] = true; k++;
+    }
+    levels.push(lev);
+  }
+  return levels;
+}
+
+// ---------------------------------------------------------------------------
+// Labels (MathJax -> SVG paths; plain text fallback)
+// ---------------------------------------------------------------------------
+const texCache = new Map();
+function escXml(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+function texBox(tex) {
+  if (texCache.has(tex)) return texCache.get(tex);
+  const fs = P.fontPx;
+  let box;
+  if (mjReady) {
+    const svg = MathJax.tex2svg(tex, { display: false }).querySelector('svg');
+    const vb = svg.getAttribute('viewBox').split(/[\s,]+/).map(Number);
+    const s = fs / 1000;
+    const inner = svg.innerHTML.replace(/currentColor/g, '#000');
+    box = { w: vb[2] * s, h: vb[3] * s,
+            at: (X, Y) => '<g transform="translate(' + (X - vb[0] * s).toFixed(2) + ',' + (Y - vb[1] * s).toFixed(2) +
+                          ') scale(' + s + ')">' + inner + '</g>' };
+  } else {
+    const w = 0.55 * fs * tex.length, h = fs;
+    box = { w, h, at: (X, Y) => '<text x="' + X.toFixed(2) + '" y="' + (Y + 0.75 * h).toFixed(2) +
+                  '" font-family="serif" font-style="italic" font-size="' + fs + '">' + escXml(tex) + '</text>' };
+  }
+  texCache.set(tex, box);
+  return box;
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+function draw(T, braidList) {
+  const L = layout(T), info = L.info, n = L.leaves.length;
+  const slotX = i => i;
+  const paths = [], labels = [];   // paths: {pts:[[subpath points]], cap}; labels: {x,y,text,ha}
+
+  // Output line and fusion/splitting edges.
+  const ri = info[root.id];
+  paths.push({ subs: [[[ri.x, 0], [ri.x, L.yRoot]]], cap: 'butt' });
+  labels.push({ x: ri.x + P.finalLabelOff[0], y: L.yRoot - 0.65 * P.outputDrop + P.finalLabelOff[1],
+                text: T.nodes[root.id].text, ha: 'left' });
+  for (const id in info) {
+    const o = info[id];
+    if (o.parent === null) continue;
+    const p = info[o.parent];
+    paths.push({ subs: [[[o.x, o.y], [p.x, p.y]]], cap: 'round' });
+    if (!o.leaf) {
+      const dx = o.side === 'left' ? -P.linkLabelOff[0] : P.linkLabelOff[0];
+      labels.push({ x: 0.5 * (o.x + p.x) + dx, y: 0.5 * (o.y + p.y) + P.linkLabelOff[1],
+                    text: T.nodes[id].text, ha: 'center' });
+    }
+  }
+
+  // Braid: one path per strand, broken where it passes under.
+  const levels = crossingLevels(braidList, n);
+  const slotStrand = L.leaves.map((_, i) => i);      // slot -> strand (= leaf index)
+  const strandSlot = L.leaves.map((_, i) => i);
+  const subs = L.leaves.map((_, i) => [[[slotX(i), L.yLeaves], [slotX(i), L.yLeaves + P.braidToFusion]]]);
+  const last = k => subs[k][subs[k].length - 1];
+  let y = L.yLeaves + P.braidToFusion;
+  const NT = 80;
+  levels.forEach((lev, li) => {
+    if (li > 0) { y += P.levelGap; for (let k = 0; k < n; k++) last(k).push([slotX(strandSlot[k]), y]); }
+    const y1 = y + P.crossingDrop, moved = new Set();
+    for (const c of lev) {
+      const so = slotStrand[c.over], su = slotStrand[c.under];
+      const curve = (k, x0, x1, under) => {
+        const g = Math.min(Math.max(P.crossingGap, 0), 0.45);
+        let broken = false;
+        for (let q = 1; q <= NT; q++) {
+          const t = q / NT, s = 3 * t * t - 2 * t * t * t, pt = [x0 + (x1 - x0) * s, y + P.crossingDrop * t];
+          if (under && t > 0.5 - g / 2 && t < 0.5 + g / 2) { if (!broken) { subs[k].push([]); broken = true; } continue; }
+          last(k).push(pt);
+        }
+      };
+      curve(so, slotX(c.over), slotX(c.under), false);
+      curve(su, slotX(c.under), slotX(c.over), true);
+      moved.add(so); moved.add(su);
+    }
+    for (let k = 0; k < n; k++) if (!moved.has(k)) last(k).push([slotX(strandSlot[k]), y1]);
+    for (const c of lev) {
+      const a = slotStrand[c.over], b = slotStrand[c.under];
+      slotStrand[c.over] = b; slotStrand[c.under] = a; strandSlot[a] = c.under; strandSlot[b] = c.over;
+    }
+    y = y1;
+  });
+  const yTop = levels.length ? y + P.initialStem : y;
+  for (let k = 0; k < n; k++) {
+    if (levels.length) last(k).push([slotX(strandSlot[k]), yTop]);
+    paths.push({ subs: subs[k], cap: 'butt' });
+    labels.push({ x: slotX(strandSlot[k]) + P.topLabelOff[0], y: yTop + P.topLabelOff[1],
+                  text: T.nodes[L.leaves[k]].text, ha: 'left' });
+    if (levels.length)
+      labels.push({ x: slotX(k) + P.leafLabelOff[0], y: L.yLeaves + P.leafLabelOff[1],
+                    text: T.nodes[L.leaves[k]].text, ha: 'left' });
+  }
+
+  // Bounds (units), including labels.
+  let x0 = -0.65, x1 = (n - 1) + 0.65, y0 = -0.45, y1 = yTop + 0.45;
+  const U = P.U;
+  const lab = labels.filter(l => l.text.trim() !== '').map(l => {
+    const b = texBox(l.text.trim());
+    const lx = l.ha === 'left' ? l.x : l.x - 0.5 * b.w / U;
+    x0 = Math.min(x0, lx - 0.05); x1 = Math.max(x1, lx + b.w / U + 0.05);
+    y0 = Math.min(y0, l.y - 0.5 * b.h / U - 0.05); y1 = Math.max(y1, l.y + 0.5 * b.h / U + 0.05);
+    return { b, lx, ly: l.y };
+  });
+  const X = x => ((x - x0) * U).toFixed(2), Y = yy => ((y1 - yy) * U).toFixed(2);
+  const W = Math.ceil((x1 - x0) * U), Hh = Math.ceil((y1 - y0) * U);
+
+  let out = '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + Hh +
+            '" viewBox="0 0 ' + W + ' ' + Hh + '">';
+  for (const p of paths) {
+    const d = p.subs.filter(s => s.length > 1)
+      .map(s => 'M' + s.map(pt => X(pt[0]) + ' ' + Y(pt[1])).join(' L')).join(' ');
+    out += '<path d="' + d + '" fill="none" stroke="#000" stroke-width="' + P.lw +
+           '" stroke-linecap="' + p.cap + '" stroke-linejoin="round"/>';
+  }
+  for (const l of lab)
+    out += l.b.at((l.lx - x0) * U, (y1 - l.ly) * U - 0.5 * l.b.h);
+  out += '</svg>';
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Synchronise inputs <-> state, then redraw
+// ---------------------------------------------------------------------------
+function sync() {
+  // Read the boxes.
+  for (const r of rows) {
+    r.c1.text = parseName(r.inC1.value).base;
+    r.c2.text = parseName(r.inC2.value).base;
+    if (r.isRoot) root.text = parseName(r.inP.value).base;
+    else if (r.inP.value !== r.parentShown) { r.parentText = r.inP.value; r.parentId = null; r.pending = true; }
+  }
+
+  // Resolve edited parent boxes (repeat: a parent may be created by another pending row).
+  let T, N;
+  for (let it = 0; it <= rows.length + 1; it++) {
+    T = buildTree(); N = computeNames(T);
+    let changed = false;
+    for (const r of rows) {
+      if (!r.pending) continue;
+      const res = resolveParent(r.parentText, N.groups);
+      if (res.id !== undefined && T.inTree.has(res.id)) {
+        r.parentId = res.id; r.pending = false; r.pendingMsg = ''; changed = true;
+      } else r.pendingMsg = res.msg;
+    }
+    if (!changed) break;
+  }
+  T = buildTree(); N = computeNames(T);
+  tree = T; names = N.nm;
+
+  // Write the boxes back (with numbering) and warnings.
+  rows.forEach((r, k) => {
+    r.el.querySelector('.title').textContent = r.isRoot ? 'Root splitting:' : 'Splitting ' + (k + 1) + ':';
+    const ok = T.status.get(r) === 'ok';
+    const show = node => (T.inTree.has(node.id) ? N.nm[node.id] : node.text);
+    if (r.isRoot) r.inP.value = N.nm[root.id];
+    else if (r.parentId !== null && T.inTree.has(r.parentId)) r.inP.value = N.nm[r.parentId];
+    else r.inP.value = r.parentText;
+    r.parentShown = r.inP.value;
+    r.inC1.value = show(r.c1); r.inC2.value = show(r.c2);
+    r.warnEl.textContent = ok ? '' : r.isRoot ? '' : T.status.get(r);
+  });
+
+  // Braid words.
+  const L = layout(T), n = L.leaves.length;
+  document.getElementById('slotInfo').textContent =
+    'Slots at the bottom of the braid: ' + L.leaves.map((id, i) => (i + 1) + ': ' + (N.nm[id] || '(empty)')).join(',  ');
+  const B = parseBraid(document.getElementById('braid').value, n);
+  document.getElementById('braidWarn').textContent = B.err ? B.err + ' (braid not drawn)' : '';
+
+  document.getElementById('preview').innerHTML = draw(T, B.err ? [] : B.list);
+}
+
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+function currentSvg() { return document.querySelector('#preview svg'); }
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function exportSvg() {
+  sync();
+  const s = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(currentSvg());
+  download(new Blob([s], { type: 'image/svg+xml' }), 'fusion_tree.svg');
+}
+async function makePdf() {
+  const el = currentSvg();
+  const w = +el.getAttribute('width') * 0.75, h = +el.getAttribute('height') * 0.75;   // px -> pt
+  const doc = new window.jspdf.jsPDF({ orientation: w > h ? 'l' : 'p', unit: 'pt', format: [w, h] });
+  await window.svg2pdf.svg2pdf(el, doc, { x: 0, y: 0, width: w, height: h });
+  return doc;
+}
+async function exportPdf() {
+  sync();
+  const warn = document.getElementById('exportWarn');
+  warn.textContent = '';
+  if (window.jspdf && window.svg2pdf) {
+    try { (await makePdf()).save('fusion_tree.pdf'); return; }
+    catch (e) { warn.textContent = 'PDF library failed (' + e.message + '); using the print dialog instead.'; }
+  } else warn.textContent = 'PDF library not loaded; choose "Save as PDF" in the print dialog.';
+  const win = window.open('', '_blank');
+  win.document.write('<html><head><title>fusion_tree</title><style>@page{margin:0} body{margin:0}</style></head><body>' +
+                     currentSvg().outerHTML + '</body></html>');
+  win.document.close(); win.focus(); win.print();
+}
+
+// ---------------------------------------------------------------------------
+// Init: a -> b c, braid (12)
+// ---------------------------------------------------------------------------
+addRow('a', 'b', 'c', true);
+document.getElementById('addBtn').addEventListener('click', () => { addRow('', '', '', false); sync(); });
+document.getElementById('braid').addEventListener('change', sync);
+document.getElementById('updateBtn').addEventListener('click', sync);
+document.getElementById('svgBtn').addEventListener('click', exportSvg);
+document.getElementById('pdfBtn').addEventListener('click', exportPdf);
+sync();
+</script>
+</body>
+</html>
