@@ -4,7 +4,7 @@
   Interactive splitting-tree + braid diagram (same geometry as plot_fusion_tree_braid.py).
 
   Reading convention: bottom to top. The root splits, its children may split again, and the
-  leaves are then braided. Braid word (ij) = slot i passes OVER slot j, slots counted from 1
+  leaves are then braided. Braid word (i,j) = slot i passes OVER slot j, slots counted from 1
   on the left at the bottom of that crossing; words are applied left to right = bottom to top.
 
   External libraries (need internet): MathJax 3 (LaTeX labels), jsPDF + svg2pdf.js (PDF export).
@@ -44,18 +44,21 @@
 
 <div id="preview"></div>
 
-<div class="note">Each row: parent &rarr; child 1 (left), child 2 (right). LaTeX allowed, e.g. \sigma.
+<div class="note">Each row: parent &rarr; child 1 (left), child 2 (right). LaTeX allowed, e.g. \sigma. The label ... gives a dotted, unlabelled line.
   Repeated labels are numbered b(1), b(2), ... from bottom to top, then left to right.</div>
 <div id="rows"></div>
 <button id="addBtn">Add splitting</button>
 
-<p>Braid words: <input id="braid" value="(12)">
+<p>Braid words: <input id="braid" value="(1,2)">
   <span id="braidWarn" class="warn"></span><br>
-  <span class="note">(ij): slot i passes over slot j (j = i&plusmn;1), slots counted from 1 on the left.
+  <span class="note">(i,j): slot i passes over slot j (j = i&plusmn;1), slots counted from 1 on the left; (12) is corrected to (1,2).
   Words are read left to right = bottom to top. Empty = no braiding.</span><br>
   <span class="note" id="slotInfo"></span></p>
 
-<p><button id="updateBtn">Update preview</button></p>
+<p><button id="updateBtn">Update preview</button>
+  <button id="cfgOutBtn">Export configuration</button> <button id="cfgInBtn">Import configuration</button>
+  <input type="file" id="cfgFile" accept=".csv,.txt,text/csv,text/plain" style="display:none">
+  <span id="cfgMsg"></span></p>
 <p><button id="pdfBtn">Export PDF</button> <button id="svgBtn">Export SVG</button>
   <span id="exportWarn" class="warn"></span></p>
 
@@ -205,18 +208,25 @@ function resolveParent(text, groups) {
 // ---------------------------------------------------------------------------
 // Braid words
 // ---------------------------------------------------------------------------
+// Canonical form of a braid word: (i,j). Two digits without a separator, e.g. (12),
+// become (1,2); spaces around/instead of the comma are removed. Other text is left
+// untouched (parseBraid reports it).
+function normalizeBraid(str) {
+  return str.replace(/\(\s*(\d)(\d)\s*\)/g, '($1,$2)')
+            .replace(/\(\s*(\d+)\s*(?:,|\s)\s*(\d+)\s*\)/g, '($1,$2)');
+}
+
 function parseBraid(str, n) {
   const s = str.trim();
   if (s === '') return { list: [] };
   const rest = s.replace(/\([^()]*\)/g, '').trim();
-  if (rest !== '') return { err: 'unexpected text "' + rest + '"; use pairs like (12)(23)' };
+  if (rest !== '') return { err: 'unexpected text "' + rest + '"; use pairs like (1,2)(2,3)' };
   const list = [];
   for (const m of s.matchAll(/\(([^()]*)\)/g)) {
     const c = m[1].trim();
     let i, j, mm;
-    if ((mm = c.match(/^(\d+)\s*[, ]\s*(\d+)$/))) { i = +mm[1]; j = +mm[2]; }
-    else if (/^\d\d$/.test(c)) { i = +c[0]; j = +c[1]; }
-    else return { err: '"(' + c + ')" is not a pair of slots (use (1,2) for slots above 9)' };
+    if ((mm = c.match(/^(\d+)\s*,\s*(\d+)$/))) { i = +mm[1]; j = +mm[2]; }
+    else return { err: '"(' + c + ')" is not a pair of slots; write them as (i,j), e.g. (10,11)' };
     if (Math.abs(i - j) !== 1) return { err: '"(' + c + ')": slots must be neighbours' };
     if (Math.min(i, j) < 1 || Math.max(i, j) > n) return { err: '"(' + c + ')": slots must be between 1 and ' + n };
     list.push({ over: i - 1, under: j - 1, lo: Math.min(i, j) - 1 });
@@ -244,6 +254,8 @@ function crossingLevels(list, n) {
 // Labels (MathJax -> SVG paths; plain text fallback)
 // ---------------------------------------------------------------------------
 const texCache = new Map();
+// A node labelled "..." (or ...(k)) is drawn dotted and unlabelled.
+function isDots(t) { return (t || '').trim() === '...'; }
 function escXml(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function texBox(tex) {
   if (texCache.has(tex)) return texCache.get(tex);
@@ -270,24 +282,39 @@ function texBox(tex) {
 // Drawing
 // ---------------------------------------------------------------------------
 function draw(T, braidList) {
-  const L = layout(T), info = L.info, n = L.leaves.length;
-  const slotX = i => i;
+  const L = layout(T), info = L.info, n = L.leaves.length, U = P.U;
+  const box = t => { t = (t || '').trim(); return (t === '' || isDots(t)) ? null : texBox(t); };
+  // Widen the slot spacing so long leaf labels (left-aligned next to each strand)
+  // do not reach the neighbouring strand.
+  const maxLeafW = Math.max(0, ...L.leaves.map(id => { const b = box(T.nodes[id].text); return b ? b.w / U : 0; }));
+  const sp = Math.max(1, maxLeafW + P.topLabelOff[0] + 0.25);
+  for (const id in info) info[id].x *= sp;
+  const slotX = i => i * sp;
   const paths = [], labels = [];   // paths: {pts:[[subpath points]], cap}; labels: {x,y,text,ha}
 
   // Output line and fusion/splitting edges.
   const ri = info[root.id];
-  paths.push({ subs: [[[ri.x, 0], [ri.x, L.yRoot]]], cap: 'butt' });
+  paths.push({ subs: [[[ri.x, 0], [ri.x, L.yRoot]]], cap: 'butt', dash: isDots(T.nodes[root.id].text) });
   labels.push({ x: ri.x + P.finalLabelOff[0], y: L.yRoot - 0.65 * P.outputDrop + P.finalLabelOff[1],
                 text: T.nodes[root.id].text, ha: 'left' });
   for (const id in info) {
     const o = info[id];
     if (o.parent === null) continue;
     const p = info[o.parent];
-    paths.push({ subs: [[[o.x, o.y], [p.x, p.y]]], cap: 'round' });
-    if (!o.leaf) {
-      const dx = o.side === 'left' ? -P.linkLabelOff[0] : P.linkLabelOff[0];
-      labels.push({ x: 0.5 * (o.x + p.x) + dx, y: 0.5 * (o.y + p.y) + P.linkLabelOff[1],
-                    text: T.nodes[id].text, ha: 'center' });
+    paths.push({ subs: [[[o.x, o.y], [p.x, p.y]]], cap: 'round', dash: isDots(T.nodes[id].text) });
+    const b = box(T.nodes[id].text);
+    if (!o.leaf && b) {
+      // Internal link label: default position as in MATLAB, but pushed away from the
+      // edge so that its inner side clears the edge over the label's full height.
+      const w = b.w / U, h = b.h / U, g = 0.12;   // g includes half the line width
+      const xm = 0.5 * (o.x + p.x), ym = 0.5 * (o.y + p.y) + P.linkLabelOff[1];
+      const lineX = yy => p.x + (yy - p.y) * (o.x - p.x) / (o.y - p.y);
+      if (o.side === 'left')
+        labels.push({ x: Math.min(xm - P.linkLabelOff[0] + w / 2, lineX(ym + h / 2) - g), y: ym,
+                      text: T.nodes[id].text, ha: 'right' });
+      else
+        labels.push({ x: Math.max(xm + P.linkLabelOff[0] - w / 2, lineX(ym + h / 2) + g), y: ym,
+                      text: T.nodes[id].text, ha: 'left' });
     }
   }
 
@@ -327,20 +354,21 @@ function draw(T, braidList) {
   const yTop = levels.length ? y + P.initialStem : y;
   for (let k = 0; k < n; k++) {
     if (levels.length) last(k).push([slotX(strandSlot[k]), yTop]);
-    paths.push({ subs: subs[k], cap: 'butt' });
+    paths.push({ subs: subs[k], cap: 'butt', dash: isDots(T.nodes[L.leaves[k]].text) });
     labels.push({ x: slotX(strandSlot[k]) + P.topLabelOff[0], y: yTop + P.topLabelOff[1],
                   text: T.nodes[L.leaves[k]].text, ha: 'left' });
-    if (levels.length)
-      labels.push({ x: slotX(k) + P.leafLabelOff[0], y: L.yLeaves + P.leafLabelOff[1],
+    const bl = box(T.nodes[L.leaves[k]].text);
+    if (levels.length && bl)       // keep the label's bottom above the leaf point (clear of the edge below)
+      labels.push({ x: slotX(k) + P.leafLabelOff[0],
+                    y: Math.max(L.yLeaves + P.leafLabelOff[1], L.yLeaves + 0.04 + 0.5 * bl.h / U),
                     text: T.nodes[L.leaves[k]].text, ha: 'left' });
   }
 
   // Bounds (units), including labels.
-  let x0 = -0.65, x1 = (n - 1) + 0.65, y0 = -0.45, y1 = yTop + 0.45;
-  const U = P.U;
-  const lab = labels.filter(l => l.text.trim() !== '').map(l => {
+  let x0 = -0.65, x1 = (n - 1) * sp + 0.65, y0 = -0.45, y1 = yTop + 0.45;
+  const lab = labels.filter(l => l.text.trim() !== '' && !isDots(l.text)).map(l => {
     const b = texBox(l.text.trim());
-    const lx = l.ha === 'left' ? l.x : l.x - 0.5 * b.w / U;
+    const lx = l.ha === 'left' ? l.x : l.ha === 'right' ? l.x - b.w / U : l.x - 0.5 * b.w / U;
     x0 = Math.min(x0, lx - 0.05); x1 = Math.max(x1, lx + b.w / U + 0.05);
     y0 = Math.min(y0, l.y - 0.5 * b.h / U - 0.05); y1 = Math.max(y1, l.y + 0.5 * b.h / U + 0.05);
     return { b, lx, ly: l.y };
@@ -354,7 +382,8 @@ function draw(T, braidList) {
     const d = p.subs.filter(s => s.length > 1)
       .map(s => 'M' + s.map(pt => X(pt[0]) + ' ' + Y(pt[1])).join(' L')).join(' ');
     out += '<path d="' + d + '" fill="none" stroke="#000" stroke-width="' + P.lw +
-           '" stroke-linecap="' + p.cap + '" stroke-linejoin="round"/>';
+           '" stroke-linecap="' + (p.dash ? 'round' : p.cap) + '" stroke-linejoin="round"' +
+           (p.dash ? ' stroke-dasharray="0 ' + 2.2 * P.lw + '"' : '') + '/>';   // dotted: round zero-length dashes
   }
   for (const l of lab)
     out += l.b.at((l.lx - x0) * U, (y1 - l.ly) * U - 0.5 * l.b.h);
@@ -408,7 +437,9 @@ function sync() {
   const L = layout(T), n = L.leaves.length;
   document.getElementById('slotInfo').textContent =
     'Slots at the bottom of the braid: ' + L.leaves.map((id, i) => (i + 1) + ': ' + (N.nm[id] || '(empty)')).join(',  ');
-  const B = parseBraid(document.getElementById('braid').value, n);
+  const braidEl = document.getElementById('braid');
+  braidEl.value = normalizeBraid(braidEl.value);
+  const B = parseBraid(braidEl.value, n);
   document.getElementById('braidWarn').textContent = B.err ? B.err + ' (braid not drawn)' : '';
 
   document.getElementById('preview').innerHTML = draw(T, B.err ? [] : B.list);
@@ -451,7 +482,125 @@ async function exportPdf() {
 }
 
 // ---------------------------------------------------------------------------
-// Init: a -> b c, braid (12)
+// Configuration file (CSV)
+//   kind,parent,child1,child2,parent_row,parent_child
+//   split,a,b,c,,            first split row = root splitting (parent = root label)
+//   split,b,d,e,1,1          parent = child 1 of split row 1 (1-based); parent_row may be
+//                            "root", or empty (then the parent is found by its name)
+//   braid,(1,2)(2,3),,,,     at most one braid row (may be omitted = no braiding)
+// ---------------------------------------------------------------------------
+const CSV_HEADER = ['kind', 'parent', 'child1', 'child2', 'parent_row', 'parent_child'];
+
+function csvField(v) {
+  v = String(v);
+  return /[",\r\n]/.test(v) || /^\s|\s$/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+}
+function parseCsv(text) {            // RFC 4180; returns array of rows (arrays of strings)
+  const out = []; let row = [], f = '', q = false, i = 0;
+  text = text.replace(/^﻿/, '');
+  while (i < text.length) {
+    const ch = text[i];
+    if (q) {
+      if (ch === '"') { if (text[i + 1] === '"') { f += '"'; i += 2; continue; } q = false; i++; continue; }
+      f += ch; i++; continue;
+    }
+    if (ch === '"') { q = true; i++; continue; }
+    if (ch === ',') { row.push(f); f = ''; i++; continue; }
+    if (ch === '\r' || ch === '\n') {
+      row.push(f); out.push(row); row = []; f = '';
+      i += (ch === '\r' && text[i + 1] === '\n') ? 2 : 1; continue;
+    }
+    f += ch; i++;
+  }
+  if (q) throw new Error('unterminated quoted field');
+  if (f !== '' || row.length) { row.push(f); out.push(row); }
+  return out.filter(r => !(r.length === 1 && r[0].trim() === ''));   // drop blank lines
+}
+
+function exportConfig() {
+  sync();
+  const lines = [CSV_HEADER.join(',')];
+  rows.forEach((r, k) => {
+    let pr = '', pc = '';
+    if (!r.isRoot && r.parentId !== null && tree.inTree.has(r.parentId)) {
+      if (r.parentId === root.id) pr = 'root';
+      else rows.forEach((q, j) => {
+        if (q.c1.id === r.parentId) { pr = j + 1; pc = 1; }
+        if (q.c2.id === r.parentId) { pr = j + 1; pc = 2; }
+      });
+    }
+    lines.push(['split', r.inP.value, r.inC1.value, r.inC2.value, pr, pc].map(csvField).join(','));
+  });
+  lines.push(['braid', document.getElementById('braid').value, '', '', '', ''].map(csvField).join(','));
+  download(new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/csv' }), 'fusion_tree_config.csv');
+  document.getElementById('cfgMsg').textContent = '';
+}
+
+// Check the file; returns {splits:[{parent,c1,c2,ref}], braid} or throws Error(message).
+function readConfig(text) {
+  let data;
+  try { data = parseCsv(text); } catch (e) { throw new Error('not a valid CSV file (' + e.message + ')'); }
+  if (!data.length) throw new Error('the file is empty');
+  const head = data[0].map(h => h.trim().toLowerCase());
+  if (head.length < CSV_HEADER.length || CSV_HEADER.some((h, i) => head[i] !== h))
+    throw new Error('the first line must be: ' + CSV_HEADER.join(','));
+  const splits = [], braids = [];
+  data.slice(1).forEach((r, i) => {
+    const line = i + 2;
+    while (r.length < CSV_HEADER.length) r.push('');
+    if (r.slice(CSV_HEADER.length).some(v => v.trim() !== ''))
+      throw new Error('line ' + line + ': too many fields');
+    const kind = r[0].trim().toLowerCase();
+    if (kind === 'split') splits.push({ line, parent: r[1], c1: r[2], c2: r[3], pr: r[4].trim(), pc: r[5].trim() });
+    else if (kind === 'braid') braids.push(r[1]);
+    else throw new Error('line ' + line + ': kind must be "split" or "braid", not "' + r[0] + '"');
+  });
+  if (!splits.length) throw new Error('no split rows (the first split row is the root splitting)');
+  if (braids.length > 1) throw new Error('more than one braid row');
+  splits.forEach((s, k) => {
+    if (k === 0) {
+      if (s.pr !== '' || s.pc !== '') throw new Error('line ' + s.line + ': the root splitting must have empty parent_row and parent_child');
+      s.ref = null; return;
+    }
+    if (s.pr === '') { if (s.pc !== '') throw new Error('line ' + s.line + ': parent_child given without parent_row'); s.ref = null; }
+    else if (s.pr.toLowerCase() === 'root') { s.ref = 'root'; }
+    else {
+      const row = Number(s.pr), ch = Number(s.pc);
+      if (!Number.isInteger(row) || row < 1 || row > splits.length || row === k + 1)
+        throw new Error('line ' + s.line + ': parent_row must be another split row number (1 to ' + splits.length + ') or "root"');
+      if (ch !== 1 && ch !== 2) throw new Error('line ' + s.line + ': parent_child must be 1 or 2');
+      s.ref = { row: row - 1, child: ch };
+    }
+  });
+  return { splits, braid: braids.length ? braids[0] : '' };
+}
+
+function loadConfig(cfg) {
+  rows.forEach(r => r.el.remove()); rows.length = 0;
+  cfg.splits.forEach((s, k) => addRow(s.parent, s.c1, s.c2, k === 0));
+  cfg.splits.forEach((s, k) => {
+    if (k === 0 || s.ref === null) return;                 // resolved by name in sync()
+    const r = rows[k];
+    r.parentId = s.ref === 'root' ? root.id : rows[s.ref.row]['c' + s.ref.child].id;
+    r.parentShown = r.inP.value;                           // not an edit: keep the id
+  });
+  document.getElementById('braid').value = cfg.braid;
+  sync();
+}
+
+async function importConfig(file) {
+  const msg = document.getElementById('cfgMsg');
+  let cfg;
+  try { cfg = readConfig(await file.text()); }
+  catch (e) { msg.className = 'warn'; msg.textContent = 'Not imported: ' + e.message + '.'; return; }
+  loadConfig(cfg);
+  const bad = rows.some(r => r.warnEl.textContent !== '') || document.getElementById('braidWarn').textContent !== '';
+  msg.className = bad ? 'warn' : '';
+  msg.textContent = 'Imported ' + file.name + (bad ? ', but some rows have warnings (see above).' : '.');
+}
+
+// ---------------------------------------------------------------------------
+// Init: a -> b c, braid (1,2)
 // ---------------------------------------------------------------------------
 addRow('a', 'b', 'c', true);
 document.getElementById('addBtn').addEventListener('click', () => { addRow('', '', '', false); sync(); });
@@ -459,6 +608,12 @@ document.getElementById('braid').addEventListener('change', sync);
 document.getElementById('updateBtn').addEventListener('click', sync);
 document.getElementById('svgBtn').addEventListener('click', exportSvg);
 document.getElementById('pdfBtn').addEventListener('click', exportPdf);
+document.getElementById('cfgOutBtn').addEventListener('click', exportConfig);
+document.getElementById('cfgInBtn').addEventListener('click', () => document.getElementById('cfgFile').click());
+document.getElementById('cfgFile').addEventListener('change', e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (f) importConfig(f);
+});
 sync();
 </script>
 </body>
